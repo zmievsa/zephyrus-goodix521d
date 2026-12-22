@@ -641,13 +641,40 @@ mod tests {
             IdentifyOutcome::Retry { out } => panic!("unexpected retry: {out:?}"),
         }
 
-        // Different finger with identical PRNU/dome must reject
+        // Append-only adaptive study (flags=2) on a strong genuine match must
+        // append a valid view (action=1) without ever accepting the impostor.
+        match ctx.identify(&probe, &[&tpl], true).unwrap() {
+            IdentifyOutcome::Result {
+                out,
+                updated_template,
+            } => {
+                assert_eq!(out.matched, 1);
+                if let Some(upd) = updated_template {
+                    assert_eq!(out.study_action, 1, "expected append-only study action=1");
+                    assert!(template_valid(&upd), "studied template must validate");
+                    assert!(
+                        upd.len() > tpl.len(),
+                        "append-only study should grow template"
+                    );
+                }
+            }
+            IdentifyOutcome::Retry { out } => panic!("unexpected retry: {out:?}"),
+        }
+
+        // Different finger with identical PRNU/dome must reject and never study
         let imp = synth_tx45_distorted(&base, 3.7, 0.0, 0.0, 0.0, 0.0);
-        match ctx.identify(&imp, &[&tpl], false).unwrap() {
-            IdentifyOutcome::Result { out, .. } => {
+        match ctx.identify(&imp, &[&tpl], true).unwrap() {
+            IdentifyOutcome::Result {
+                out,
+                updated_template,
+            } => {
                 assert_eq!(
                     out.matched, 0,
                     "impostor with same PRNU/dome must not match: {out:?}"
+                );
+                assert!(
+                    updated_template.is_none(),
+                    "impostor must never trigger study"
                 );
             }
             IdentifyOutcome::Retry { .. } => {}

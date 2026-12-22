@@ -16,7 +16,7 @@ It combines three existing open-source Goodix 521d projects into a single privat
 4. **Defense-in-depth verification**:
    - Zero-touch `Tx45 + 0x28` empty-sensor baseline refresh on every session start.
    - Streaming `>= 3 / 10` multi-frame voting with fresh per-frame `gx_worker_load` state.
-   - Post-decision native adaptive study (runs at most once per touch, strictly *after* an independent `>= 3`-vote match, on the single best `q >= 25, cov >= 65` frame, validated with `milan_template_valid` before atomic `0600` save).
+   - Post-decision append-only adaptive study (`flags = 2`: runs at most once per touch, strictly *after* an independent `>= 3`-vote match, on the single best `q >= 25, cov >= 65` frame, appending up to 50 views without overwriting original enrolled anchors, validated with `milan_template_valid` before atomic `0600` save).
    - Volatile RAM zeroization of raw biometric frames, bursts, and PSK buffers on drop.
 
 > **Read before pairing.** `goodix521d pair` **erases and reflashes the sensor app firmware** (`GFUSB_GM168SEC_APP_10034`) and **replaces the sensor's factory key** with a random local private key. If you dual-boot Windows, Windows Hello will require re-pairing. The IAP bootloader is never written, so an interrupted pairing run can be resumed. Use at your own risk.

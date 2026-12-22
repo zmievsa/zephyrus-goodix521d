@@ -492,7 +492,11 @@ int milan_identify(MilanCtx *ctx,
     if (prc != 0 || pre[0] != 0)
         return 2; /* preprocess retry */
 
-    int flags = allow_study ? 1 : 0;
+    /* Goodix Type-17 flags:
+     *   0 = study disabled
+     *   2 = append-only study up to capacity (50 views), allow_replace=0 so
+     *       original enrolled anchor views are never overwritten by drift. */
+    int flags = allow_study ? 2 : 0;
     bool any_valid = false;
     bool any_retry = false;
 
