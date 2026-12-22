@@ -104,6 +104,17 @@ fprintd-verify
 journalctl -u fprintd.service -n 50 -f
 ```
 
+### Omarchy: animated enrollment panel
+On [Omarchy](https://omarchy.org), once the sensor is paired and `fprintd.service` is running this driver, enroll from the full-screen fingerprint panel instead of the terminal:
+```sh
+omarchy setup security fingerprint
+```
+Each run registers the next free finger (right index first, then left index, thumbs, and so on) and leaves enrolled fingers alone. It takes 24 touches plus one verifying touch, and `Esc` cancels. The first finger ever enrolled also computes the flat-field map.
+
+The daemon reports what the panel draws: stage count, accepted touches, off-center and lift hints, and a finger that is already enrolled under another name (three matching touches, the same count a verification needs). A finger still resting from the authorization prompt or from the previous step is asked to lift first, so it never becomes a sample of the new finger.
+
+Unlike `scripts/install.sh`, the panel **does** configure PAM for `sudo`, polkit and the lock screen, and it replaces stock `libfprint` with Omarchy's `libfprint-git`. Neither affects this driver, which does not use `libfprint`.
+
 ### Optional PAM setup (manual)
 `scripts/install.sh` intentionally does not touch PAM. If you want fingerprint auth after testing `fprintd-verify`, configure `pam_fprintd.so` manually in `/etc/pam.d/` (for example, `auth sufficient pam_fprintd.so` for `sudo` or your desktop polkit/lock-screen stack), always keeping password fallback enabled.
 

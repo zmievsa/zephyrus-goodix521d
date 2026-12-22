@@ -23,6 +23,9 @@ const DEVICE_IFACE: &str = "net.reactivated.Fprint.Device";
 pub const VERIFY_BURST_FRAMES: usize = 10;
 pub const VERIFY_MATCHES_REQUIRED: usize = 3;
 
+/// How long after a touch was consumed the next action still insists on a lift.
+const LIFT_WINDOW: Duration = Duration::from_secs(10);
+
 pub fn zeroize_u16(buf: &mut [u16]) {
     for v in buf {
         unsafe { std::ptr::write_volatile(v, 0) };
@@ -84,14 +87,7 @@ pub enum FpError {
 
 type FpResult<T> = std::result::Result<T, FpError>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Verify,
-    Enroll,
-}
-
 struct Action {
-    kind: Kind,
     cancel: Arc<AtomicBool>,
     thread: std::thread::JoinHandle<()>,
 }
@@ -107,9 +103,45 @@ struct State {
     action: Option<Action>,
 }
 
-#[derive(Clone)]
+/// Remembers when a touch was last used up, so a finger still resting from one
+/// action is never read as the deliberate touch of the next: PAM retries, the
+/// verify that follows an enrollment, or an enrollment authorized by fingerprint.
+/// It expires, so a finger resting from a power-button wake still verifies.
+#[derive(Clone, Default)]
+struct TouchGate(Arc<Mutex<Option<Instant>>>);
+
+impl TouchGate {
+    fn consumed(&self) {
+        *self.0.lock().unwrap() = Some(Instant::now());
+    }
+
+    fn needs_lift(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < LIFT_WINDOW)
+    }
+}
+
+/// Counts enrollment touches that match a finger enrolled under another name,
+/// holding a duplicate to the same vote count a verification needs.
+struct DuplicateVotes(Vec<usize>);
+
+impl DuplicateVotes {
+    fn new(templates: usize) -> Self {
+        Self(vec![0; templates])
+    }
+
+    fn vote(&mut self, idx: usize) -> bool {
+        self.0[idx] += 1;
+        self.0[idx] >= VERIFY_MATCHES_REQUIRED
+    }
+}
+
+#[derive(Clone, Default)]
 struct Shared {
     st: Arc<Mutex<State>>,
+    gate: TouchGate,
 }
 
 fn user_of_uid(uid: u32) -> FpResult<String> {
@@ -209,12 +241,25 @@ fn emit(
 /// If the sensor is currently empty, captures a fresh 4-frame Tx45+0x28 baseline
 /// so temperature and suspend/resume drift never go stale. If a finger is already
 /// resting on the sensor (first-touch verify), safely reuses the validated cache.
-pub fn open_milan_session() -> Result<(Session, MilanCtx, Vec<u16>, f64)> {
+///
+/// With `require_lift`, or with no cached baseline to fall back on, a resting
+/// finger is waited out first: `on_lift` is called once to ask for it.
+pub fn open_milan_session(
+    require_lift: bool,
+    on_lift: &dyn Fn(),
+    cancel: &dyn Fn() -> bool,
+) -> Result<(Session, MilanCtx, Vec<u16>, f64)> {
     let mut s = Session::open(store::load_key()?)?;
     s.start()?;
     let mut ctx = MilanCtx::new(s.tcode, s.finger_dac[0])?;
 
-    let (base, mean) = if s.is_empty()? {
+    let mut empty = s.is_empty()?;
+    if !empty && (require_lift || load_cached_base().is_err()) {
+        on_lift();
+        s.wait_finger(false, cancel)?;
+        empty = s.is_empty()?;
+    }
+    let (base, mean) = if empty {
         if let Some((b, _mode, _delta, m, _std, _rms)) = s.capture_base_linear()? {
             let _ = store::save_base_frame(&b);
             (b, m)
@@ -419,6 +464,7 @@ fn verify_worker(
     finger: Option<String>,
     cancel: Arc<AtomicBool>,
     sender: String,
+    gate: TouchGate,
 ) {
     let tpls = match store::user_milan_templates(&user) {
         Ok(t) => t
@@ -431,17 +477,21 @@ fn verify_worker(
         emit(&conn, "VerifyStatus", &("verify-no-match", true));
         return;
     }
-    let (mut s, mut ctx, _base_frame, mut base_mean) = match open_milan_session() {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("verify: sensor: {e:#}");
-            emit(&conn, "VerifyStatus", &("verify-disconnected", true));
-            return;
-        }
-    };
-    let slices: Vec<&[u8]> = tpls.iter().map(|t| t.1.as_slice()).collect();
     let alive = client_alive(&conn, sender);
     let cancelled = || cancel.load(Ordering::Relaxed) || !alive();
+    let ask_lift = || emit(&conn, "VerifyStatus", &("verify-remove-and-retry", false));
+    let (mut s, mut ctx, _base_frame, mut base_mean) =
+        match open_milan_session(gate.needs_lift(), &ask_lift, &cancelled) {
+            Ok(x) => x,
+            Err(e) => {
+                if !cancelled() {
+                    eprintln!("verify: sensor: {e:#}");
+                    emit(&conn, "VerifyStatus", &("verify-disconnected", true));
+                }
+                return;
+            }
+        };
+    let slices: Vec<&[u8]> = tpls.iter().map(|t| t.1.as_slice()).collect();
     let mut retries = 0u32;
     loop {
         let tag = format!(
@@ -472,6 +522,7 @@ fn verify_worker(
                     emit(&conn, "VerifyStatus", &("verify-retry-scan", false));
                 }
                 if retries >= 5 {
+                    gate.consumed();
                     emit(&conn, "VerifyStatus", &("verify-no-match", true));
                     return;
                 }
@@ -518,6 +569,7 @@ fn verify_worker(
                         Err(e) => eprintln!("verify {user}: study update skipped: {e:#}"),
                     }
                 }
+                gate.consumed();
                 emit(&conn, "VerifyFingerMatched", &(fname,));
                 emit(&conn, "VerifyStatus", &("verify-match", true));
                 return;
@@ -532,6 +584,7 @@ fn verify_worker(
                     "verify {user}: no match (votes={matches}/{total} valid={valid} dec={} q={} cov={})",
                     best.decision, best.quality, best.coverage
                 );
+                gate.consumed();
                 emit(&conn, "VerifyStatus", &("verify-no-match", true));
                 return;
             }
@@ -552,15 +605,24 @@ fn enroll_worker(
     finger: String,
     cancel: Arc<AtomicBool>,
     sender: String,
+    gate: TouchGate,
 ) {
-    let (mut s, mut ctx, base_frame, mut base_mean) = match open_milan_session() {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("enroll: sensor: {e:#}");
-            emit(&conn, "EnrollStatus", &("enroll-disconnected", true));
-            return;
-        }
-    };
+    let alive = client_alive(&conn, sender);
+    let cancelled = || cancel.load(Ordering::Relaxed) || !alive();
+    let ask_lift = || emit(&conn, "EnrollStatus", &("enroll-remove-and-retry", false));
+    // Always from an empty sensor: the touch that authorized this enrollment may
+    // be another finger, and must not become the first sample of this one.
+    let (mut s, mut ctx, base_frame, mut base_mean) =
+        match open_milan_session(true, &ask_lift, &cancelled) {
+            Ok(x) => x,
+            Err(e) => {
+                if !cancelled() {
+                    eprintln!("enroll: sensor: {e:#}");
+                    emit(&conn, "EnrollStatus", &("enroll-disconnected", true));
+                }
+                return;
+            }
+        };
     let total = milan::ENROLL_SAMPLES;
     let mut en = match MilanEnroll::new(total) {
         Ok(e) => e,
@@ -570,8 +632,13 @@ fn enroll_worker(
             return;
         }
     };
-    let alive = client_alive(&conn, sender);
-    let cancelled = || cancel.load(Ordering::Relaxed) || !alive();
+    let others: Vec<(String, Vec<u8>)> = store::user_milan_templates(&user)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(f, _)| *f != finger)
+        .collect();
+    let other_slices: Vec<&[u8]> = others.iter().map(|t| t.1.as_slice()).collect();
+    let mut duplicate = DuplicateVotes::new(others.len());
     let mut first = true;
 
     // First-ever enrollment on an uncalibrated sensor: collect 24 clean Tx45 bursts
@@ -591,6 +658,7 @@ fn enroll_worker(
                 }
             };
             first = false;
+            gate.consumed();
             bursts.0.push(burst);
             eprintln!(
                 "enroll {user}/{finger}: flat-field pass {}/{total}",
@@ -670,7 +738,24 @@ fn enroll_worker(
             }
         };
         first = false;
-        match en.add_frame(&mut ctx, frame.as_slice()) {
+        gate.consumed();
+        let added = en.add_frame(&mut ctx, frame.as_slice());
+        if !other_slices.is_empty()
+            && matches!(added, Ok((EnrollStatus::Ok | EnrollStatus::Completed, ..)))
+            && let Ok(IdentifyOutcome::Result { out, .. }) =
+                ctx.identify(frame.as_slice(), &other_slices, false)
+            && out.matched != 0
+            && let Ok(idx) = usize::try_from(out.matched_index)
+            && duplicate.vote(idx)
+        {
+            eprintln!(
+                "enroll {user}/{finger}: already enrolled as {}",
+                others[idx].0
+            );
+            emit(&conn, "EnrollStatus", &("enroll-duplicate", true));
+            return;
+        }
+        match added {
             Ok((EnrollStatus::Ok, q, cov, ov, cnt, _)) => {
                 eprintln!(
                     "enroll {user}/{finger}: stage {cnt}/{total} (q={q} cov={cov}% ov={ov}%)"
@@ -782,8 +867,12 @@ impl Device {
             };
             if gone {
                 eprintln!("dropping stale claim of {s}");
-                self.stop_action(true);
-                self.sh.st.lock().unwrap().claim = None;
+                self.stop_action().await;
+                // Another client may have claimed the device during the wait.
+                let mut st = self.sh.st.lock().unwrap();
+                if st.claim.as_ref().is_some_and(|c| c.sender == s) {
+                    st.claim = None;
+                }
             }
         }
     }
@@ -801,13 +890,15 @@ impl Device {
         }
     }
 
-    fn stop_action(&self, _force: bool) -> Option<Kind> {
+    /// Cancels the running action and waits for it to let go of the sensor. The
+    /// join runs off the D-Bus executor, which the worker may itself be waiting
+    /// on for a reply.
+    async fn stop_action(&self) {
         let a = self.sh.st.lock().unwrap().action.take();
-        a.map(|a| {
+        if let Some(a) = a {
             a.cancel.store(true, Ordering::Relaxed);
-            let _ = a.thread.join();
-            a.kind
-        })
+            let _ = blocking::unblock(move || a.thread.join()).await;
+        }
     }
 
     fn busy(&self) -> bool {
@@ -818,15 +909,11 @@ impl Device {
         st.action.is_some()
     }
 
-    fn start(&self, kind: Kind, f: impl FnOnce(Arc<AtomicBool>) + Send + 'static) {
+    fn start(&self, f: impl FnOnce(Arc<AtomicBool>) + Send + 'static) {
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
         let thread = std::thread::spawn(move || f(c2));
-        self.sh.st.lock().unwrap().action = Some(Action {
-            kind,
-            cancel,
-            thread,
-        });
+        self.sh.st.lock().unwrap().action = Some(Action { cancel, thread });
     }
 }
 
@@ -924,7 +1011,7 @@ impl Device {
     ) -> std::result::Result<(), FpError> {
         let (sender, _) = caller(conn, &hdr).await?;
         self.check_claimed(&sender)?;
-        self.stop_action(true);
+        self.stop_action().await;
         self.sh.st.lock().unwrap().claim = None;
         Ok(())
     }
@@ -960,9 +1047,8 @@ impl Device {
             "any".to_string()
         };
         let bconn = zbus::blocking::Connection::from(conn.clone());
-        self.start(Kind::Verify, move |cancel| {
-            verify_worker(bconn, user, finger, cancel, sender)
-        });
+        let gate = self.sh.gate.clone();
+        self.start(move |cancel| verify_worker(bconn, user, finger, cancel, sender, gate));
         Device::verify_finger_selected(&em, &selected).await?;
         Ok(())
     }
@@ -974,7 +1060,7 @@ impl Device {
     ) -> std::result::Result<(), FpError> {
         let (sender, _) = caller(conn, &hdr).await?;
         self.check_claimed(&sender)?;
-        let _ = self.stop_action(false);
+        self.stop_action().await;
         Ok(())
     }
 
@@ -999,9 +1085,8 @@ impl Device {
         }
         let finger = finger_name.to_string();
         let bconn = zbus::blocking::Connection::from(conn.clone());
-        self.start(Kind::Enroll, move |cancel| {
-            enroll_worker(bconn, user, finger, cancel, sender)
-        });
+        let gate = self.sh.gate.clone();
+        self.start(move |cancel| enroll_worker(bconn, user, finger, cancel, sender, gate));
         Ok(())
     }
 
@@ -1012,7 +1097,7 @@ impl Device {
     ) -> std::result::Result<(), FpError> {
         let (sender, _) = caller(conn, &hdr).await?;
         self.check_claimed(&sender)?;
-        self.stop_action(false);
+        self.stop_action().await;
         Ok(())
     }
 
@@ -1062,9 +1147,7 @@ impl Device {
 
 pub fn run() -> Result<()> {
     zbus::block_on(async {
-        let sh = Shared {
-            st: Arc::new(Mutex::new(State::default())),
-        };
+        let sh = Shared::default();
         let builder = if std::env::var_os("G521D_SESSION_BUS").is_some() {
             zbus::connection::Builder::session()?
         } else {
@@ -1083,4 +1166,29 @@ pub fn run() -> Result<()> {
         std::future::pending::<()>().await;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_gate_asks_for_a_lift_only_right_after_a_touch() {
+        let gate = TouchGate::default();
+        assert!(!gate.needs_lift());
+        gate.consumed();
+        assert!(gate.needs_lift());
+        *gate.0.lock().unwrap() = Instant::now().checked_sub(LIFT_WINDOW);
+        assert!(!gate.needs_lift());
+    }
+
+    #[test]
+    fn duplicate_needs_three_touches_on_the_same_finger() {
+        let mut votes = DuplicateVotes::new(2);
+        assert!(!votes.vote(0));
+        assert!(!votes.vote(1));
+        assert!(!votes.vote(0));
+        assert!(!votes.vote(1));
+        assert!(votes.vote(0));
+    }
 }

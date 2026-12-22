@@ -31,6 +31,10 @@ fn finger_label(name: &str) -> &'static str {
     }
 }
 
+pub fn ask_lift() {
+    println!("Lift your finger off the power button...");
+}
+
 const ENROLL_HINTS: [&str; 24] = [
     "natural center press",
     "natural press (lift fully, press normally)",
@@ -208,7 +212,8 @@ pub fn setup(user: &str, fingers: &[&str]) -> Result<()> {
     crate::install_ctrlc();
 
     println!("Initializing sensor (keep finger off power button for 0.5s)...");
-    let (mut s, mut ctx, base_frame, base_mean) = open_milan_session()?;
+    let (mut s, mut ctx, base_frame, base_mean) =
+        open_milan_session(true, &ask_lift, &crate::cancelled)?;
     println!(
         "Ready: {} | Milan Type-17 (Tx45 flat-field={}) | OTP valid={} | base={base_mean:.1} | TLS={}",
         s.firmware,

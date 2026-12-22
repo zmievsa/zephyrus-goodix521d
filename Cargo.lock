@@ -1003,6 +1003,7 @@ name = "zephyrus-goodix521d"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blocking",
  "cc",
  "ctrlc",
  "nix",

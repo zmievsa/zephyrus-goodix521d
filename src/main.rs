@@ -223,7 +223,8 @@ fn enroll(user: &str, finger: &str) -> Result<()> {
     }
     store::user_dir(user)?;
     install_ctrlc();
-    let (mut s, mut ctx, base_frame, base_mean) = daemon::open_milan_session()?;
+    let (mut s, mut ctx, base_frame, base_mean) =
+        daemon::open_milan_session(true, &guide::ask_lift, &cancelled)?;
     guide::enroll_interactive(&mut s, &mut ctx, &base_frame, base_mean, user, finger)
 }
 
@@ -234,7 +235,8 @@ fn verify(user: &str, tries: usize) -> Result<()> {
         bail!("{user} has no enrolled fingers");
     }
     let slices: Vec<&[u8]> = tpls.iter().map(|t| t.1.as_slice()).collect();
-    let (mut s, mut ctx, _base_frame, base_mean) = daemon::open_milan_session()?;
+    let (mut s, mut ctx, _base_frame, base_mean) =
+        daemon::open_milan_session(false, &guide::ask_lift, &cancelled)?;
     let mut k = 0usize;
     while k < tries {
         print!("  [{}/{tries}] touch sensor ... ", k + 1);
