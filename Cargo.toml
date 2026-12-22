@@ -1,0 +1,29 @@
+[package]
+name = "zephyrus-goodix521d"
+version = "0.1.0"
+edition = "2024"
+description = "Linux Goodix 27c6:521d fingerprint driver for ASUS ROG Zephyrus (private TLS-PSK, Milan Type-17, Tx45 flat-field calibration)"
+license = "LGPL-2.1-or-later"
+repository = "https://github.com/zmievsa/zephyrus-goodix521d"
+keywords = ["fingerprint", "fprintd", "goodix", "zephyrus", "linux"]
+categories = ["hardware-support", "authentication"]
+
+[[bin]]
+name = "goodix521d"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[dependencies]
+anyhow = "1.0.105"
+ctrlc = "3.5.4"
+nix = { version = "0.32.0", features = ["user"] }
+openssl = "0.10.82"
+rusb = "0.9.4"
+serde = "1.0.230"
+zbus = "5"
+
+[build-dependencies]
+cc = "1.2"

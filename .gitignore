@@ -1,0 +1,9 @@
+/target
+.env
+*.bin
+*.gxtpl
+*.mtpl
+*.tpl
+*.tmp
+corpus/
+firmware/
