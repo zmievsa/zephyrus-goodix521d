@@ -19,6 +19,8 @@ const BUS_NAME: &str = "net.reactivated.Fprint";
 const MANAGER_PATH: &str = "/net/reactivated/Fprint/Manager";
 const DEVICE_PATH: &str = "/net/reactivated/Fprint/Device/0";
 const DEVICE_IFACE: &str = "net.reactivated.Fprint.Device";
+const ENROLL: &str = "net.reactivated.fprint.device.enroll";
+const SET_USERNAME: &str = "net.reactivated.fprint.device.setusername";
 
 pub const VERIFY_BURST_FRAMES: usize = 10;
 pub const VERIFY_MATCHES_REQUIRED: usize = 3;
@@ -176,11 +178,21 @@ async fn caller(conn: &Connection, hdr: &Header<'_>) -> FpResult<(String, u32)> 
     Ok((sender, uid))
 }
 
-fn resolve_user(username: &str, uid: u32) -> FpResult<String> {
+/// Another user's fingers need polkit's `setusername`, as in stock fprintd. It is
+/// asked without a prompt, so only root and callers a rule names pass.
+async fn resolve_user(
+    conn: &Connection,
+    sender: &str,
+    username: &str,
+    uid: u32,
+) -> FpResult<String> {
     if username.is_empty() {
         return user_of_uid(uid);
     }
-    if uid != 0 && uid_of_user(username)? != uid {
+    if uid != 0
+        && uid_of_user(username)? != uid
+        && !polkit_allows(conn, sender, uid, SET_USERNAME, false).await
+    {
         return Err(FpError::PermissionDenied(
             "not allowed to act for another user".into(),
         ));
@@ -188,7 +200,13 @@ fn resolve_user(username: &str, uid: u32) -> FpResult<String> {
     Ok(username.to_string())
 }
 
-async fn polkit_allows(conn: &Connection, sender: &str, uid: u32, action: &str) -> bool {
+async fn polkit_allows(
+    conn: &Connection,
+    sender: &str,
+    uid: u32,
+    action: &str,
+    may_prompt: bool,
+) -> bool {
     if uid == 0 {
         return true;
     }
@@ -205,7 +223,13 @@ async fn polkit_allows(conn: &Connection, sender: &str, uid: u32, action: &str) 
         let details: HashMap<&str, &str> = HashMap::new();
         p.call(
             "CheckAuthorization",
-            &(("system-bus-name", subj), action, details, 1u32, ""),
+            &(
+                ("system-bus-name", subj),
+                action,
+                details,
+                u32::from(may_prompt),
+                "",
+            ),
         )
         .await
     }
@@ -921,8 +945,8 @@ impl Device {
         #[zbus(connection)] conn: &Connection,
         #[zbus(header)] hdr: Header<'_>,
     ) -> std::result::Result<Vec<String>, FpError> {
-        let (_, uid) = caller(conn, &hdr).await?;
-        let user = resolve_user(username, uid)?;
+        let (sender, uid) = caller(conn, &hdr).await?;
+        let user = resolve_user(conn, &sender, username, uid).await?;
         let f = store::list_fingers(&user).map_err(|e| FpError::Internal(e.to_string()))?;
         if f.is_empty() {
             return Err(FpError::NoEnrolledPrints(
@@ -939,11 +963,11 @@ impl Device {
         #[zbus(header)] hdr: Header<'_>,
     ) -> std::result::Result<(), FpError> {
         let (sender, uid) = caller(conn, &hdr).await?;
-        let user = resolve_user(username, uid)?;
-        if !polkit_allows(conn, &sender, uid, "net.reactivated.fprint.device.enroll").await {
-            return Err(FpError::PermissionDenied(
-                "Not Authorized: net.reactivated.fprint.device.enroll".into(),
-            ));
+        let user = resolve_user(conn, &sender, username, uid).await?;
+        if !polkit_allows(conn, &sender, uid, ENROLL, true).await {
+            return Err(FpError::PermissionDenied(format!(
+                "Not Authorized: {ENROLL}"
+            )));
         }
         store::delete_fingers(&user, None).map_err(|e| FpError::PrintsNotDeleted(e.to_string()))
     }
@@ -955,10 +979,10 @@ impl Device {
     ) -> std::result::Result<(), FpError> {
         let (sender, uid) = caller(conn, &hdr).await?;
         let user = self.check_claimed(&sender)?;
-        if !polkit_allows(conn, &sender, uid, "net.reactivated.fprint.device.enroll").await {
-            return Err(FpError::PermissionDenied(
-                "Not Authorized: net.reactivated.fprint.device.enroll".into(),
-            ));
+        if !polkit_allows(conn, &sender, uid, ENROLL, true).await {
+            return Err(FpError::PermissionDenied(format!(
+                "Not Authorized: {ENROLL}"
+            )));
         }
         store::delete_fingers(&user, None).map_err(|e| FpError::PrintsNotDeleted(e.to_string()))
     }
@@ -974,10 +998,10 @@ impl Device {
         if !store::FINGERS.contains(&finger_name) {
             return Err(FpError::InvalidFingername("Invalid finger name".into()));
         }
-        if !polkit_allows(conn, &sender, uid, "net.reactivated.fprint.device.enroll").await {
-            return Err(FpError::PermissionDenied(
-                "Not Authorized: net.reactivated.fprint.device.enroll".into(),
-            ));
+        if !polkit_allows(conn, &sender, uid, ENROLL, true).await {
+            return Err(FpError::PermissionDenied(format!(
+                "Not Authorized: {ENROLL}"
+            )));
         }
         store::delete_fingers(&user, Some(finger_name))
             .map_err(|e| FpError::PrintsNotDeleted(e.to_string()))
@@ -990,7 +1014,7 @@ impl Device {
         #[zbus(header)] hdr: Header<'_>,
     ) -> std::result::Result<(), FpError> {
         let (sender, uid) = caller(conn, &hdr).await?;
-        let user = resolve_user(username, uid)?;
+        let user = resolve_user(conn, &sender, username, uid).await?;
         self.reap(conn).await;
         let mut st = self.sh.st.lock().unwrap();
         if st.claim.is_some() {
@@ -1071,10 +1095,10 @@ impl Device {
         if !store::FINGERS.contains(&finger_name) {
             return Err(FpError::InvalidFingername("Invalid finger name".into()));
         }
-        if !polkit_allows(conn, &sender, uid, "net.reactivated.fprint.device.enroll").await {
-            return Err(FpError::PermissionDenied(
-                "Not Authorized: net.reactivated.fprint.device.enroll".into(),
-            ));
+        if !polkit_allows(conn, &sender, uid, ENROLL, true).await {
+            return Err(FpError::PermissionDenied(format!(
+                "Not Authorized: {ENROLL}"
+            )));
         }
         if self.busy() {
             return Err(FpError::AlreadyInUse("Action already in progress".into()));
