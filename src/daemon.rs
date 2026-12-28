@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
 use zbus::{Connection, interface};
+use zbus::{ObjectPath, OwnedObjectPath, Variant};
 
 const BUS_NAME: &str = "net.reactivated.Fprint";
 const MANAGER_PATH: &str = "/net/reactivated/Fprint/Manager";
@@ -200,8 +200,8 @@ async fn polkit_allows(conn: &Connection, sender: &str, uid: u32, action: &str) 
             "org.freedesktop.PolicyKit1.Authority",
         )
         .await?;
-        let mut subj: HashMap<&str, Value> = HashMap::new();
-        subj.insert("name", Value::from(sender));
+        let mut subj: HashMap<&str, Variant> = HashMap::new();
+        subj.insert("name", Variant::from(sender));
         let details: HashMap<&str, &str> = HashMap::new();
         p.call(
             "CheckAuthorization",
@@ -219,18 +219,14 @@ async fn polkit_allows(conn: &Connection, sender: &str, uid: u32, action: &str) 
     }
 }
 
-fn emit(
-    conn: &zbus::blocking::Connection,
-    signal: &str,
-    body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
-) {
-    if let Err(e) = conn.emit_signal(
+fn emit(conn: &Connection, signal: &str, body: &(impl serde::Serialize + zbus::DynamicType)) {
+    if let Err(e) = zbus::block_on(conn.emit_signal(
         None::<zbus::names::BusName>,
         DEVICE_PATH,
         DEVICE_IFACE,
         signal,
         body,
-    ) {
+    )) {
         eprintln!("emit {signal}: {e}");
     }
 }
@@ -459,7 +455,7 @@ pub fn verify_press_streaming(
 }
 
 fn verify_worker(
-    conn: zbus::blocking::Connection,
+    conn: Connection,
     user: String,
     finger: Option<String>,
     cancel: Arc<AtomicBool>,
@@ -600,7 +596,7 @@ fn verify_worker(
 }
 
 fn enroll_worker(
-    conn: zbus::blocking::Connection,
+    conn: Connection,
     user: String,
     finger: String,
     cancel: Arc<AtomicBool>,
@@ -815,14 +811,14 @@ fn enroll_worker(
     }
 }
 
-fn client_alive(conn: &zbus::blocking::Connection, sender: String) -> impl Fn() -> bool {
-    let proxy = zbus::blocking::fdo::DBusProxy::new(conn).ok();
+fn client_alive(conn: &Connection, sender: String) -> impl Fn() -> bool {
+    let proxy = zbus::block_on(zbus::fdo::DBusProxy::new(conn)).ok();
     let last = Mutex::new((Instant::now(), true));
     move || {
         let mut l = last.lock().unwrap();
         if l.0.elapsed() > Duration::from_secs(1) {
             let ok = match (&proxy, zbus::names::BusName::try_from(sender.as_str())) {
-                (Some(p), Ok(n)) => p.name_has_owner(n).unwrap_or(true),
+                (Some(p), Ok(n)) => zbus::block_on(p.name_has_owner(n)).unwrap_or(true),
                 _ => true,
             };
             *l = (Instant::now(), ok);
@@ -1046,7 +1042,7 @@ impl Device {
         } else {
             "any".to_string()
         };
-        let bconn = zbus::blocking::Connection::from(conn.clone());
+        let bconn = conn.clone();
         let gate = self.sh.gate.clone();
         self.start(move |cancel| verify_worker(bconn, user, finger, cancel, sender, gate));
         Device::verify_finger_selected(&em, &selected).await?;
@@ -1084,7 +1080,7 @@ impl Device {
             return Err(FpError::AlreadyInUse("Action already in progress".into()));
         }
         let finger = finger_name.to_string();
-        let bconn = zbus::blocking::Connection::from(conn.clone());
+        let bconn = conn.clone();
         let gate = self.sh.gate.clone();
         self.start(move |cancel| enroll_worker(bconn, user, finger, cancel, sender, gate));
         Ok(())
@@ -1149,14 +1145,14 @@ pub fn run() -> Result<()> {
     zbus::block_on(async {
         let sh = Shared::default();
         let builder = if std::env::var_os("G521D_SESSION_BUS").is_some() {
-            zbus::connection::Builder::session()?
+            zbus::connection::Builder::session()
         } else {
-            zbus::connection::Builder::system()?
+            zbus::connection::Builder::system()
         };
         let _conn = builder
-            .name(BUS_NAME)?
-            .serve_at(MANAGER_PATH, Manager)?
-            .serve_at(DEVICE_PATH, Device { sh })?
+            .name(BUS_NAME)
+            .serve_at(MANAGER_PATH, Manager)
+            .serve_at(DEVICE_PATH, Device { sh })
             .build()
             .await?;
         eprintln!(
